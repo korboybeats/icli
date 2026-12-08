@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import notify
 
 // Native lock and notification seams; the lease and policy below are extracted
 // verbatim from production, with only the lease file redirected to this fixture.

@@ -23,9 +23,75 @@ Without terminal input or `--ignore-lease`, guarded commands without the
 holder's `ICLI_LEASE` token fail with exit 75 and `error: leased`.
 Background commands run without a token and never renew, acquire or release
 the lease, even when called with the holder's token. Guarded holder commands
-renew it; for a run that only observes the phone, explicitly renew with
-`lease acquire --owner <same-owner> --ttl <seconds>` using the existing token.
-The lease expires after its idle time (default 600 seconds) without renewal.
+renew it; for a run that only observes the phone, send heartbeats (below).
+The lease lapses after its idle time without renewal.
+
+## A lease lives only while its holder uses the phone
+
+Bind the lease to the process that drives the phone, so it ends the moment
+that process ends, however it ends:
+
+- `icli lease hold --owner <name>` holds the lease while it runs and its standard
+  input stays open. It prints the lease (with `token`) as one JSON line. Every
+  line it reads is a heartbeat. End of input releases it and prints
+  `{"held":false,"released":true,...}`; a lease it loses (lapsed, released or taken
+  over) prints `{"lost":true,...}` and exits 75. Run it as the command of its own
+  ssh session from a host script: when the script ends, is killed or its
+  connection drops, the session's input closes and the lease is released.
+
+  ```python
+  hold = subprocess.Popen(['ssh-to-phone', 'icli lease hold --owner myapp-build'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+  token = json.loads(hold.stdout.readline())['token']   # exit 75 and no token: held by another
+  ...                                                  # ICLI_LEASE=<token> icli ...; hold.stdin.write('\n') as a heartbeat
+  hold.stdin.close(); hold.wait()                      # release
+  ```
+
+- `icli lease acquire --owner <name> --pid <pid>` binds the lease to a running
+  process, typically the shell that runs the commands: in a persistent ssh
+  shell, `icli lease acquire --owner myapp-build --pid $`. The lease ends when that
+  shell exits, which it does when its ssh connection drops.
+
+A bound lease whose process is gone reads as free at once. The lease watchdog,
+`icli lease watchdog`, which launchd starts (job `com.korboy.icli.lease-watchdog`,
+written to `<jbroot>/var/lib/icli/lease-watchdog.plist` on first use) whenever a lease
+is taken and none runs, removes such a lease within half a second, removes a
+lease that lapsed, and posts lease-changed each time, so runners waiting for
+that notification wake at once. It looks at the lease file and the holder
+twice a second and exits 15 seconds after the last lease is gone. A `lease hold` that is killed is
+freed the same way.
+
+## Idle limit and heartbeats
+
+Every lease, bound or not, lapses after its idle seconds without a guarded
+command or heartbeat carrying its token. The limits come from
+`/var/mobile/Library/Preferences/com.korboy.icli.lease.json`, read on every use:
+
+```json
+{"idle_seconds": 600, "max_idle_seconds": 86400}
+```
+
+`idle_seconds` is the limit of a lease taken without `--ttl`. A larger `--ttl` than
+`max_idle_seconds` is cut to it (the reply says `ttl_clamped: true` and the
+`idle_seconds` it got); `--ttl` outside 1–86400 is still refused. Lowering
+`max_idle_seconds` also shortens leases already held. Without the file the
+values above apply. `ICLI_LEASE_SETTINGS=<path>` names another file for the
+leases one command takes, for tests: it can only lower their limits, and
+whether any lease has lapsed is always decided by the real file.
+
+A run that watches the phone without guarded commands keeps its lease with
+heartbeats: a line sent to `lease hold` (costs nothing on the phone) or
+`icli lease touch --token <token>` (or with `ICLI_LEASE` set). Send one well
+inside the idle limit. Heartbeats do not post lease-changed, since nothing a
+waiting runner watches changed; `lease touch` exits 75 when the lease is gone or
+another runner holds it.
+
+## What holds the lease
+
+`icli lease status` (and every `leased` refusal) shows, besides `owner`,
+`seconds_left`, `idle_seconds` and `mine`: `seconds_idle` (since the last
+command or heartbeat with the token), `max_idle_seconds`, `bound`, and for a bound
+lease `holder_pid`, `holder_alive` and `holder_process` (its name).
 
 | Runs alongside a lease | Automated commands requiring its token or the override |
 | --- | --- |

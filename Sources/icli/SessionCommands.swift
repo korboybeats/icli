@@ -102,15 +102,19 @@ struct LeaseCommand: ParsableCommand {
         discussion: """
         While a lease is held, automated interaction and shared-state changes without its token fail with error leased and exit status 75; \
         terminal commands always run. Use icli --ignore-lease <command> to bypass it with piped input or scripts, without changing the lease. \
-        Background file work and inspection, lease and status still run. Pass the token as ICLI_LEASE=<token>. A lease is held until it is released: \
-        guarded commands carrying the token keep it alive, however long the run. Background commands never renew it. Only a lease no guarded command has used \
-        for --ttl seconds (default 600) lapses, so a runner that crashed or lost its connection frees the device.
+        Background file work and inspection, lease and status still run. Pass the token as ICLI_LEASE=<token>. \
+        Guarded commands carrying the token, and heartbeats (lease touch, or a line sent to lease hold), keep it alive; a lease nothing has used \
+        for its idle seconds lapses (--ttl, default and maximum from \(Lease.settingsPath)). \
+        Prefer a lease bound to a process, which ends the moment that process exits, is killed or loses its ssh connection: \
+        lease hold lives as long as its input stays open, and lease acquire --pid binds to a running process (a shell's $). \
+        A watchdog removes a bound or lapsed lease and posts the lease-changed notification at once.
 
-          export ICLI_LEASE=$(icli lease acquire --owner myapp-ui-tests | jq -r .token)
+          ssh phone icli lease hold --owner myapp-ui-tests    # one JSON line with the token; send a newline as a heartbeat; close stdin to release
+          export ICLI_LEASE=$(icli lease acquire --owner myapp-ui-tests --pid $ | jq -r .token)
           ...
           icli lease release
         """,
-        subcommands: [Acquire.self, Release.self, StatusCommand.self, Indicator.self],
+        subcommands: [Acquire.self, Release.self, StatusCommand.self, Touch.self, Hold.self, Indicator.self, Watchdog.self],
     )
 
     struct Indicator: ParsableCommand {
@@ -129,14 +133,71 @@ struct LeaseCommand: ParsableCommand {
         }
     }
 
+    static let ttlHelp: ArgumentHelp = "Idle seconds, 1–86400, cut to the settings file's max_idle_seconds: the lease lapses after this long without a guarded command or heartbeat carrying its token. Default: the settings file's idle_seconds (600 without one). Acquiring again with the token renews it."
+
     struct Acquire: ParsableCommand {
         @OptionGroup var output: OutputOptions
         @Option(help: "Who holds it, shown to anyone refused.") var owner: String
-        @Option(help: "Idle seconds, 1–86400: the lease lapses only after this long without a guarded command carrying its token. Background commands do not renew it. Acquiring again with the token renews it.") var ttl: Double = Lease.defaultIdleSeconds
+        @Option(help: LeaseCommand.ttlHelp) var ttl: Double?
+        @Option(help: "Bind the lease to this running process (for example the shell's $): it ends when that process exits.") var pid: Int32?
         @Flag(help: "Take it over from another holder.") var force = false
         func run() {
             Lease.exempt = true
-            emit(allowWhenLocked: true, output) { try acquireLease(owner: owner, seconds: ttl, force: force) }
+            Lease.watchdogLauncher = startLeaseWatchdog
+            emit(allowWhenLocked: true, output) { try acquireLease(owner: owner, seconds: ttl, force: force, holder: pid) }
+        }
+    }
+
+    struct Touch: ParsableCommand {
+        static var configuration = CommandConfiguration(
+            abstract: "Heartbeat: renew the lease's idle time without a guarded command.",
+            discussion: "For a run that watches the phone without commands that need the lease. Only the holder's token renews it; it does not post lease-changed. Exit 75 when the lease is gone or another runner holds it.",
+        )
+        @OptionGroup var output: OutputOptions
+        @Option(help: "The lease token; default ICLI_LEASE.") var token: String?
+        func run() {
+            Lease.exempt = true
+            emit(allowWhenLocked: true, output) { try touchLease(token: token ?? Lease.callerToken) }
+        }
+    }
+
+    struct Hold: ParsableCommand {
+        static var configuration = CommandConfiguration(
+            abstract: "Hold the lease while this process runs and its input stays open.",
+            discussion: """
+            Prints the lease (with its token) as one JSON line, then waits. Each line it reads is a heartbeat. \
+            End of input releases the lease and prints a last line; so does losing it (exit 75). \
+            Killing it, or closing the ssh connection it runs in, frees the lease within a moment. Example, from a host script:
+
+              ssh phone icli lease hold --owner myapp-ui-tests    # read the token line; write a newline to keep it; close stdin to release
+            """,
+        )
+        @OptionGroup var output: OutputOptions
+        @Option(help: "Who holds it, shown to anyone refused.") var owner: String
+        @Option(help: LeaseCommand.ttlHelp) var ttl: Double?
+        @Flag(help: "Take it over from another holder.") var force = false
+        func run() {
+            Lease.exempt = true
+            Lease.watchdogLauncher = startLeaseWatchdog
+            do {
+                let status = try holdLease(owner: owner, seconds: ttl, force: force) { line in
+                    let data = (try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys])) ?? Data()
+                    try? FileHandle.standardOutput.write(contentsOf: data + Data("\n".utf8))
+                }
+                Darwin.exit(status)
+            } catch {
+                emit(allowWhenLocked: true, output) { throw error }
+            }
+        }
+    }
+
+    struct Watchdog: ParsableCommand {
+        static var configuration = CommandConfiguration(
+            abstract: "Started through launchd for a new lease; frees it when its holder exits or it lapses.",
+            shouldDisplay: false,
+        )
+        func run() {
+            Lease.watch()
         }
     }
 

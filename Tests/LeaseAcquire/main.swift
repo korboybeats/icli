@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import notify
 
 // The lease and its acquire and release functions below are extracted verbatim
 // from production, with only the lease file redirected to this fixture. The race
@@ -133,8 +134,8 @@ print("renew/release race: \(rounds) rounds x \(runners) runners, released lease
 try? FileManager.default.removeItem(atPath: Lease.path)
 let first = try acquireLease(owner: "alpha", seconds: 600, force: false)
 let alpha = first["token"] as? String ?? ""
-require(Set(first.keys) == ["owner", "expires_at", "seconds_left", "idle_seconds", "last_used_at", "acquired_at",
-                                "held", "token"], "acquire output changed: \(first.keys.sorted())")
+require(Set(first.keys).isSuperset(of: ["owner", "expires_at", "seconds_left", "idle_seconds", "last_used_at", "acquired_at",
+                                         "held", "token"]), "acquire output lost a field: \(first.keys.sorted())")
 require(first["held"] as? Bool == true && first["owner"] as? String == "alpha" && !alpha.isEmpty, "acquire failed")
 let alphaBytes = leaseBytes()
 require(exitStatus { try acquireLease(owner: "beta", seconds: 600, force: false) } == 75, "live lease taken without --force")

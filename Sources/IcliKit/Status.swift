@@ -67,14 +67,25 @@ public func deviceStatus() -> [String: Any] {
 /// its token fail with `leased`. The CLI bypasses this for terminal input or
 /// --ignore-lease. Background and bypassed commands do not check or renew it.
 ///
-/// A lease is held until its runner releases it. Every guarded command that carries
-/// the token keeps it alive, so a run of any length never loses it; only a
-/// lease nothing has used for `idle_seconds` lapses, which frees the device
-/// after a runner crashed or lost its connection without releasing.
+/// A lease lives while its runner uses the phone. Every guarded command that
+/// carries the token, and every heartbeat, moves its idle limit forward; a lease
+/// nothing has used for its idle seconds lapses. A lease bound to a process
+/// (`lease hold`, `lease acquire --pid`) also ends the moment that process exits,
+/// is killed or loses its ssh connection: from then on it reads as free. The
+/// lease watchdog, which launchd starts for a new lease, removes it then, or
+/// when it lapses, and posts lease-changed, so waiting runners hear of it at once.
 public enum Lease {
     public static let path = "/var/mobile/Library/Caches/com.korboy.icli/lease.json"
     /// While this file exists the lease indicator in SpringBoard stays hidden.
     public static let indicatorOffPath = "/var/mobile/Library/Caches/com.korboy.icli/indicator-off"
+    /// The idle limits, a JSON object the device owner edits, read on every use:
+    /// {"idle_seconds": 600, "max_idle_seconds": 86400}. idle_seconds is the
+    /// idle limit of a lease taken without --ttl; --ttl is cut to
+    /// max_idle_seconds, and a lease taken before the maximum was lowered lapses
+    /// by the lower one. ICLI_LEASE_SETTINGS names another file for the leases
+    /// this process takes, for tests: it can only lower their limits, and when
+    /// another runner's lease lapses is always read from this file.
+    public static let settingsPath = "/var/mobile/Library/Preferences/com.korboy.icli.lease.json"
     /// Posted after every change to the lease file or the indicator switch;
     /// the lease indicator in SpringBoard reads the file again when it fires.
     static let changedNotification = "com.korboy.icli.lease-changed"
@@ -90,6 +101,41 @@ public enum Lease {
     public static var bypass = false
     public static let exitStatus = 75
     public static let defaultIdleSeconds = 600.0
+    public static let defaultMaxIdleSeconds = 86400.0
+    /// Starts the watchdog (`icli lease watchdog`) when none runs; the CLI sets it to
+    /// start the launchd job, since icli itself starts no process. nil: no watchdog,
+    /// and a dead holder's or lapsed lease still reads as free.
+    public static var watchdogLauncher: (() -> Void)?
+
+    struct Limits {
+        var idle: Double
+        var maxIdle: Double
+    }
+
+    /// The settings file's limits; a missing file or value keeps the default.
+    /// `own`: the limits for a lease this process takes, lowered by ICLI_LEASE_SETTINGS.
+    static func limits(own: Bool = false) -> Limits {
+        let real = readLimits(settingsPath)
+        guard own, let test = ProcessInfo.processInfo.environment["ICLI_LEASE_SETTINGS"], !test.isEmpty else { return real }
+        let lowered = readLimits(test)
+        let maxIdle = min(lowered.maxIdle, real.maxIdle)
+        return Limits(idle: min(lowered.idle, maxIdle), maxIdle: maxIdle)
+    }
+
+    static func readLimits(_ file: String) -> Limits {
+        var idle = defaultIdleSeconds, maxIdle = defaultMaxIdleSeconds
+        if let data = FileManager.default.contents(atPath: file),
+           let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            func seconds(_ key: String) -> Double? {
+                guard let value = (settings[key] as? NSNumber)?.doubleValue, value.isFinite, value >= 1 else { return nil }
+                return min(value, 86400)
+            }
+            maxIdle = seconds("max_idle_seconds") ?? maxIdle
+            idle = seconds("idle_seconds") ?? idle
+        }
+        return Limits(idle: min(idle, maxIdle), maxIdle: maxIdle)
+    }
 
     /// Acquire, renewal and release each read the lease file and write it back.
     /// They run under an exclusive flock on this file, so of runners racing for a
@@ -120,15 +166,65 @@ public enum Lease {
         return try body()
     }
 
+    /// The lease file as written, live or not.
+    static func stored() -> [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// The live lease: before its deadline, and its holder process still running.
     static func current() -> [String: Any]? {
-        guard let data = FileManager.default.contents(atPath: path),
-              let lease = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let expires = lease["expires_at"] as? Double, expires > Date().timeIntervalSince1970
-        else { return nil }
+        guard let lease = stored(), live(lease) else { return nil }
         return lease
     }
 
-    static var callerToken: String? { ProcessInfo.processInfo.environment["ICLI_LEASE"] }
+    static func live(_ lease: [String: Any], _ limits: Limits = limits()) -> Bool {
+        deadline(lease, limits) > Date().timeIntervalSince1970 && holderAlive(lease) != false
+    }
+
+    /// When the lease lapses: its stored expiry, or sooner when the settings now
+    /// allow less idle time than it was taken with.
+    static func deadline(_ lease: [String: Any], _ limits: Limits) -> Double {
+        let expires = lease["expires_at"] as? Double ?? 0
+        return min(expires, lastUsed(lease) + limits.maxIdle)
+    }
+
+    static func lastUsed(_ lease: [String: Any]) -> Double {
+        lease["last_used_at"] as? Double ?? lease["acquired_at"] as? Double ?? 0
+    }
+
+    /// A process's start time, or nil when no process has that PID; one that has
+    /// exited and waits to be reaped counts as gone.
+    static func processStart(_ pid: pid_t) -> Double? {
+        guard pid > 0 else { return nil }
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0, info.kp_proc.p_pid == pid,
+              Int32(info.kp_proc.p_stat) != SZOMB
+        else { return nil }
+        let start = info.kp_proc.p_starttime
+        return Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000
+    }
+
+    static func processName(_ pid: pid_t) -> String? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0, info.kp_proc.p_pid == pid else { return nil }
+        return withUnsafeBytes(of: info.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    /// Whether the process a bound lease lives with still runs (the same process,
+    /// not a later one given its PID); nil for a lease bound to none.
+    static func holderAlive(_ lease: [String: Any]) -> Bool? {
+        guard let pid = lease["holder_pid"] as? Int else { return nil }
+        guard let started = processStart(pid_t(pid)) else { return false }
+        if let recorded = lease["holder_started"] as? Double, abs(recorded - started) > 0.001 { return false }
+        return true
+    }
+
+    public static var callerToken: String? { ProcessInfo.processInfo.environment["ICLI_LEASE"] }
 
     static func idleSeconds(_ lease: [String: Any]) -> Double {
         if let idle = lease["idle_seconds"] as? Double { return idle }
@@ -149,26 +245,53 @@ public enum Lease {
         ]) { $1 })
     }
 
-    /// Moves the holder's lease forward to `idle_seconds` from now. Commands
+    /// Moves the holder's lease forward to its idle seconds from now. Commands
     /// within a second of the last use skip the write.
     static func touch(_ lease: [String: Any]) {
         func recent(_ lease: [String: Any]) -> Bool {
-            Date().timeIntervalSince1970 - (lease["last_used_at"] as? Double ?? lease["acquired_at"] as? Double ?? 0) < 1
+            Date().timeIntervalSince1970 - lastUsed(lease) < 1
         }
         guard !recent(lease) else { return }
         try? locked {
             // Read again under the lock: it may have been released or taken over since.
             guard let lease = current(), lease["token"] as? String == callerToken, !recent(lease) else { return }
-            let now = Date().timeIntervalSince1970
-            var renewed = lease
-            renewed["idle_seconds"] = idleSeconds(lease)
-            renewed["last_used_at"] = now
-            renewed["expires_at"] = now + idleSeconds(lease)
-            try store(renewed)
+            try store(renewed(lease))
         }
     }
 
-    static func store(_ lease: [String: Any]) throws {
+    static func renewed(_ lease: [String: Any]) -> [String: Any] {
+        let now = Date().timeIntervalSince1970
+        let idle = min(idleSeconds(lease), limits().maxIdle)
+        var renewed = lease
+        renewed["idle_seconds"] = idle
+        renewed["last_used_at"] = now
+        renewed["expires_at"] = now + idle
+        return renewed
+    }
+
+    /// The holder's heartbeat: renews the lease like a guarded command, without
+    /// posting lease-changed, since nothing a waiting runner watches changed.
+    static func heartbeat(_ token: String) throws -> [String: Any] {
+        try locked { () throws -> [String: Any] in
+            guard let lease = current() else {
+                throw IcliError.commandFailed([
+                    "error": "not_held", "status": exitStatus, "held": false,
+                    "message": "no lease is held; it was released or lapsed",
+                ])
+            }
+            guard lease["token"] as? String == token else {
+                throw IcliError.commandFailed(describe(lease).merging([
+                    "error": "leased", "status": exitStatus,
+                    "message": "\(lease["owner"] as? String ?? "another runner") holds this device; only its token renews it",
+                ]) { $1 })
+            }
+            let next = renewed(lease)
+            try store(next, announcing: false)
+            return describe(next).merging(["held": true, "mine": true]) { $1 }
+        }
+    }
+
+    static func store(_ lease: [String: Any], announcing: Bool = true) throws {
         let directory = (path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(
             atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700],
@@ -183,17 +306,114 @@ public enum Lease {
             chown(path, 501, 501)
         }
         chmod(path, 0o600)
-        announce()
+        if announcing { announce() }
+    }
+
+    /// Removes the lease if it still has this token. Returns its owner when it did.
+    @discardableResult
+    static func release(token: String) -> String? {
+        (try? locked { () -> String? in
+            guard let lease = stored(), lease["token"] as? String == token else { return nil }
+            try? FileManager.default.removeItem(atPath: path)
+            announce()
+            return lease["owner"] as? String ?? ""
+        }) ?? nil
     }
 
     static func describe(_ lease: [String: Any]) -> [String: Any] {
-        let expires = lease["expires_at"] as? Double ?? 0
+        let limits = limits()
+        let now = Date().timeIntervalSince1970
         let acquired = lease["acquired_at"] as? Double ?? 0
-        return ["owner": lease["owner"] ?? "", "expires_at": expires,
-                "seconds_left": max(0, Int(expires - Date().timeIntervalSince1970)),
-                "idle_seconds": idleSeconds(lease),
-                "last_used_at": lease["last_used_at"] as? Double ?? acquired,
-                "acquired_at": acquired]
+        let last = lastUsed(lease)
+        let ends = deadline(lease, limits)
+        let pid = lease["holder_pid"] as? Int
+        return ["owner": lease["owner"] ?? "", "expires_at": ends,
+                "seconds_left": max(0, Int(ends - now)),
+                "idle_seconds": min(idleSeconds(lease), limits.maxIdle),
+                "last_used_at": last,
+                "acquired_at": acquired,
+                "seconds_idle": max(0, Int(now - last)),
+                "max_idle_seconds": limits.maxIdle,
+                "bound": pid != nil,
+                "holder_pid": pid.map { $0 as Any } ?? NSNull(),
+                "holder_alive": holderAlive(lease).map { $0 as Any } ?? NSNull(),
+                "holder_process": pid.flatMap { processName(pid_t($0)) }.map { $0 as Any } ?? NSNull()]
+    }
+
+    /// The running watchdog holds an exclusive flock on this file for as long as it runs.
+    static var watchdogLockPath: String {
+        ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent("watchdog.lock")
+    }
+
+    static func openWatchdogLock() -> Int32 {
+        try? FileManager.default.createDirectory(
+            atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700],
+        )
+        let fd = open(watchdogLockPath, O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
+        if fd >= 0, geteuid() == 0 { fchown(fd, 501, 501) }
+        return fd
+    }
+
+    /// Whether a watchdog runs: its lock is held.
+    static func watchdogRunning() -> Bool {
+        let fd = openWatchdogLock()
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return true }
+        flock(fd, LOCK_UN)
+        return false
+    }
+
+    /// How often the watchdog and `lease hold` look at the lease and the holder:
+    /// one read of a small file and one process lookup, far below any measurable load.
+    static let watchInterval: useconds_t = 500_000
+    /// How long the watchdog stays with no lease before it exits: runners often
+    /// take the phone again within seconds, and launchd delays a job started
+    /// again soon after it ended.
+    public static var watchdogLinger = 15.0
+
+    /// `icli lease watchdog`: runs while a lease is held. It removes the lease
+    /// the moment its holder process is gone (within watchInterval), or when it
+    /// lapses, and posts lease-changed. With no lease left for watchdogLinger
+    /// seconds it exits, inside the lease lock, so an acquire after that finds its
+    /// lock free and starts a new one. A second watchdog waits for the first to end.
+    public static func watch() {
+        let lockFD = openWatchdogLock()
+        guard lockFD >= 0 else { return }
+        while flock(lockFD, LOCK_EX) != 0 {
+            guard errno == EINTR else { return }
+        }
+        var seen: Data?
+        var lease: [String: Any]?
+        var emptySince: Double?
+        while true {
+            let data = FileManager.default.contents(atPath: path)
+            if data != seen {
+                seen = data
+                lease = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            }
+            if lease == nil || !live(lease!) {
+                let now = Date().timeIntervalSince1970
+                let empty = (try? locked { () -> Bool in
+                    // Read again under the lock: it may have been renewed or taken since.
+                    if let stored = stored() {
+                        guard !live(stored) else { return false }
+                        try? FileManager.default.removeItem(atPath: path)
+                        announce()
+                    }
+                    if now - (emptySince ?? now) >= watchdogLinger { exit(0) } // inside the lease lock: see above
+                    return true
+                }) ?? true
+                emptySince = empty ? emptySince ?? now : nil
+                seen = nil
+                if empty { usleep(watchInterval) }
+                continue
+            }
+            emptySince = nil
+            let left = deadline(lease!, limits()) - Date().timeIntervalSince1970
+            usleep(min(watchInterval, useconds_t(max(left, 0.01) * 1_000_000)))
+        }
     }
 }
 
@@ -203,32 +423,53 @@ public func leaseStatus() -> [String: Any] {
 }
 
 /// `seconds` is how long the lease survives without a command carrying its
-/// token; acquiring again with the token renews it and may change that.
-public func acquireLease(owner: String, seconds: Double, force: Bool) throws -> [String: Any] {
+/// token; acquiring again with the token renews it and may change that. nil
+/// takes the settings file's idle_seconds; more than its max_idle_seconds is cut
+/// to that (ttl_clamped). With `holder`, the lease ends when that process exits.
+public func acquireLease(owner: String, seconds: Double?, force: Bool, holder: pid_t? = nil) throws -> [String: Any] {
     guard !owner.isEmpty, owner.count <= 200 else { throw IcliError.failed("owner must be 1–200 characters") }
-    guard seconds.isFinite, (1 ... 86400).contains(seconds) else { throw IcliError.failed("ttl must be 1–86400 seconds") }
+    if let seconds {
+        guard seconds.isFinite, (1 ... 86400).contains(seconds) else { throw IcliError.failed("ttl must be 1–86400 seconds") }
+    }
+    var holderStarted: Double?
+    if let holder {
+        guard let started = Lease.processStart(holder) else { throw IcliError.failed("no running process has PID \(holder)") }
+        holderStarted = started
+    }
+    let limits = Lease.limits(own: true)
+    let idle = min(seconds ?? limits.idle, limits.maxIdle)
     // Check and write as one step under the lease lock: of runners acquiring
     // at once, one gets the device and the rest get `leased`.
-    return try Lease.locked { () throws -> [String: Any] in
+    let result = try Lease.locked { () throws -> [String: Any] in
         let now = Date().timeIntervalSince1970
         var token = UUID().uuidString
         var acquired = now
-        if let lease = Lease.current() {
-            if Lease.callerToken == lease["token"] as? String {
-                token = lease["token"] as? String ?? token
-                acquired = lease["acquired_at"] as? Double ?? now
+        var lease: [String: Any] = [:]
+        if let held = Lease.current() {
+            if Lease.callerToken == held["token"] as? String {
+                token = held["token"] as? String ?? token
+                acquired = held["acquired_at"] as? Double ?? now
+                // A renewal keeps the holder process unless it names another.
+                lease["holder_pid"] = held["holder_pid"]
+                lease["holder_started"] = held["holder_started"]
             } else if !force {
-                throw IcliError.commandFailed(Lease.describe(lease).merging([
+                throw IcliError.commandFailed(Lease.describe(held).merging([
                     "error": "leased", "status": Lease.exitStatus,
-                    "message": "\(lease["owner"] as? String ?? "another runner") holds this device; --force takes it over",
+                    "message": "\(held["owner"] as? String ?? "another runner") holds this device; --force takes it over",
                 ]) { $1 })
             }
         }
-        let lease: [String: Any] = ["owner": owner, "token": token, "acquired_at": acquired, "last_used_at": now,
-                                    "idle_seconds": seconds, "expires_at": now + seconds]
+        if let holder, let holderStarted {
+            lease["holder_pid"] = Int(holder)
+            lease["holder_started"] = holderStarted
+        }
+        lease.merge(["owner": owner, "token": token, "acquired_at": acquired, "last_used_at": now,
+                     "idle_seconds": idle, "expires_at": now + idle]) { $1 }
         try Lease.store(lease)
-        return Lease.describe(lease).merging(["held": true, "token": token]) { $1 }
+        return Lease.describe(lease).merging(["held": true, "token": token, "ttl_clamped": (seconds ?? idle) > idle]) { $1 }
     }
+    if !Lease.watchdogRunning() { Lease.watchdogLauncher?() }
+    return result
 }
 
 public func releaseLease(force: Bool) throws -> [String: Any] {
@@ -246,6 +487,49 @@ public func releaseLease(force: Bool) throws -> [String: Any] {
         try FileManager.default.removeItem(atPath: Lease.path)
         Lease.announce()
         return ["released": true, "held": false, "owner": lease["owner"] ?? ""]
+    }
+}
+
+/// `icli lease touch`: the holder's heartbeat, for a run that watches the
+/// phone without guarded commands. It does not post lease-changed.
+public func touchLease(token: String?) throws -> [String: Any] {
+    guard let token, !token.isEmpty else { throw IcliError.failed("give --token or set ICLI_LEASE") }
+    return try Lease.heartbeat(token)
+}
+
+/// `icli lease hold`: takes the lease for this process and keeps it while the
+/// process runs and its standard input stays open. It prints the lease as one
+/// JSON line; every line it reads is a heartbeat; end of input (the caller
+/// closed it, or its ssh connection dropped) releases it, and when it is
+/// killed the watchdog frees it. It returns 0 after a release, or 75 with a last line when the
+/// lease was lost (lapsed, released or taken over by another).
+public func holdLease(owner: String, seconds: Double?, force: Bool, print: ([String: Any]) -> Void) throws -> Int32 {
+    // A closed output (the connection dropped) must not kill it before it
+    // releases: a write fails with EPIPE instead.
+    signal(SIGPIPE) { _ in }
+    let lease = try acquireLease(owner: owner, seconds: seconds, force: force, holder: getpid())
+    guard let token = lease["token"] as? String else { throw IcliError.failed("acquire returned no token") }
+    print(lease)
+    func lost() -> Int32 {
+        print(["held": false, "lost": true, "error": "lease_lost", "status": Lease.exitStatus,
+               "message": "the lease was released, lapsed or taken over"])
+        return Int32(Lease.exitStatus)
+    }
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while true {
+        guard let current = Lease.current(), current["token"] as? String == token else { return lost() }
+        var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&input, 1, Int32(Lease.watchInterval / 1000))
+        if ready < 0, errno == EINTR { continue }
+        guard ready != 0 else { continue }
+        let count = read(STDIN_FILENO, &buffer, buffer.count)
+        if count < 0, errno == EINTR || errno == EAGAIN { continue }
+        if count <= 0 {
+            let owner = Lease.release(token: token)
+            print(["held": false, "released": owner != nil, "owner": owner ?? current["owner"] ?? ""])
+            return owner != nil ? 0 : lost()
+        }
+        if buffer[0 ..< count].contains(UInt8(ascii: "\n")), (try? Lease.heartbeat(token)) == nil { return lost() }
     }
 }
 
