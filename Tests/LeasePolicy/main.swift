@@ -20,7 +20,7 @@ func icli_lock_status() -> IcliLockStatus {
 }
 // PRODUCTION LOCK MESSAGE
 func icli_notify_post(_ name: String, _ hasState: Bool, _ state: UInt64, _ delivered: inout Bool) -> Bool { true }
-enum IcliError: Error { case locked; case commandFailed([String: Any]) }
+enum IcliError: Error { case locked; case failed(String); case commandFailed([String: Any]) }
 // PRODUCTION LEASE
 enum Envelope {
     static var warning: String?

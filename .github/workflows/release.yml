@@ -122,6 +122,9 @@ jobs:
       - name: Background commands and interaction lease policy
         run: ./scripts/test-lease-policy.sh
 
+      - name: One winner among simultaneous lease acquires
+        run: ./scripts/test-lease-acquire.sh
+
       - name: RootHide root names and the root on disk
         run: ./scripts/test-roothide-root.sh
 

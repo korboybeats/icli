@@ -91,6 +91,35 @@ public enum Lease {
     public static let exitStatus = 75
     public static let defaultIdleSeconds = 600.0
 
+    /// Acquire, renewal and release each read the lease file and write it back.
+    /// They run under an exclusive flock on this file, so of runners racing for a
+    /// free device exactly one takes it, and a renewal never writes back a lease
+    /// that was released or taken over after it was read.
+    static var lockPath: String {
+        ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent("lease.lock")
+    }
+
+    static func locked<T>(_ body: () throws -> T) throws -> T {
+        let directory = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(
+            atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700],
+        )
+        // flock needs only a read-only descriptor; 0644 lets mobile lock a file root created.
+        let fd = open(lockPath, O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw IcliError.failed("lease lock \(lockPath): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        if geteuid() == 0 {
+            chown(directory, 501, 501)
+            fchown(fd, 501, 501)
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else {
+                throw IcliError.failed("lease lock \(lockPath): \(String(cString: strerror(errno)))")
+            }
+        }
+        return try body()
+    }
+
     static func current() -> [String: Any]? {
         guard let data = FileManager.default.contents(atPath: path),
               let lease = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -123,13 +152,20 @@ public enum Lease {
     /// Moves the holder's lease forward to `idle_seconds` from now. Commands
     /// within a second of the last use skip the write.
     static func touch(_ lease: [String: Any]) {
-        let now = Date().timeIntervalSince1970
-        guard now - (lease["last_used_at"] as? Double ?? lease["acquired_at"] as? Double ?? 0) >= 1 else { return }
-        var renewed = lease
-        renewed["idle_seconds"] = idleSeconds(lease)
-        renewed["last_used_at"] = now
-        renewed["expires_at"] = now + idleSeconds(lease)
-        try? store(renewed)
+        func recent(_ lease: [String: Any]) -> Bool {
+            Date().timeIntervalSince1970 - (lease["last_used_at"] as? Double ?? lease["acquired_at"] as? Double ?? 0) < 1
+        }
+        guard !recent(lease) else { return }
+        try? locked {
+            // Read again under the lock: it may have been released or taken over since.
+            guard let lease = current(), lease["token"] as? String == callerToken, !recent(lease) else { return }
+            let now = Date().timeIntervalSince1970
+            var renewed = lease
+            renewed["idle_seconds"] = idleSeconds(lease)
+            renewed["last_used_at"] = now
+            renewed["expires_at"] = now + idleSeconds(lease)
+            try store(renewed)
+        }
     }
 
     static func store(_ lease: [String: Any]) throws {
@@ -171,40 +207,46 @@ public func leaseStatus() -> [String: Any] {
 public func acquireLease(owner: String, seconds: Double, force: Bool) throws -> [String: Any] {
     guard !owner.isEmpty, owner.count <= 200 else { throw IcliError.failed("owner must be 1–200 characters") }
     guard seconds.isFinite, (1 ... 86400).contains(seconds) else { throw IcliError.failed("ttl must be 1–86400 seconds") }
-    let now = Date().timeIntervalSince1970
-    var token = UUID().uuidString
-    var acquired = now
-    if let lease = Lease.current() {
-        if Lease.callerToken == lease["token"] as? String {
-            token = lease["token"] as? String ?? token
-            acquired = lease["acquired_at"] as? Double ?? now
-        } else if !force {
-            throw IcliError.commandFailed(Lease.describe(lease).merging([
-                "error": "leased", "status": Lease.exitStatus,
-                "message": "\(lease["owner"] as? String ?? "another runner") holds this device; --force takes it over",
-            ]) { $1 })
+    // Check and write as one step under the lease lock: of runners acquiring
+    // at once, one gets the device and the rest get `leased`.
+    return try Lease.locked { () throws -> [String: Any] in
+        let now = Date().timeIntervalSince1970
+        var token = UUID().uuidString
+        var acquired = now
+        if let lease = Lease.current() {
+            if Lease.callerToken == lease["token"] as? String {
+                token = lease["token"] as? String ?? token
+                acquired = lease["acquired_at"] as? Double ?? now
+            } else if !force {
+                throw IcliError.commandFailed(Lease.describe(lease).merging([
+                    "error": "leased", "status": Lease.exitStatus,
+                    "message": "\(lease["owner"] as? String ?? "another runner") holds this device; --force takes it over",
+                ]) { $1 })
+            }
         }
+        let lease: [String: Any] = ["owner": owner, "token": token, "acquired_at": acquired, "last_used_at": now,
+                                    "idle_seconds": seconds, "expires_at": now + seconds]
+        try Lease.store(lease)
+        return Lease.describe(lease).merging(["held": true, "token": token]) { $1 }
     }
-    let lease: [String: Any] = ["owner": owner, "token": token, "acquired_at": acquired, "last_used_at": now,
-                                "idle_seconds": seconds, "expires_at": now + seconds]
-    try Lease.store(lease)
-    return Lease.describe(lease).merging(["held": true, "token": token]) { $1 }
 }
 
 public func releaseLease(force: Bool) throws -> [String: Any] {
-    guard let lease = Lease.current() else {
-        try? FileManager.default.removeItem(atPath: Lease.path)
-        return ["released": false, "held": false]
+    try Lease.locked { () throws -> [String: Any] in
+        guard let lease = Lease.current() else {
+            try? FileManager.default.removeItem(atPath: Lease.path)
+            return ["released": false, "held": false]
+        }
+        guard force || Lease.callerToken == lease["token"] as? String else {
+            throw IcliError.commandFailed(Lease.describe(lease).merging([
+                "error": "leased", "status": Lease.exitStatus,
+                "message": "only the holder's ICLI_LEASE token or --force releases it",
+            ]) { $1 })
+        }
+        try FileManager.default.removeItem(atPath: Lease.path)
+        Lease.announce()
+        return ["released": true, "held": false, "owner": lease["owner"] ?? ""]
     }
-    guard force || Lease.callerToken == lease["token"] as? String else {
-        throw IcliError.commandFailed(Lease.describe(lease).merging([
-            "error": "leased", "status": Lease.exitStatus,
-            "message": "only the holder's ICLI_LEASE token or --force releases it",
-        ]) { $1 })
-    }
-    try FileManager.default.removeItem(atPath: Lease.path)
-    Lease.announce()
-    return ["released": true, "held": false, "owner": lease["owner"] ?? ""]
 }
 
 /// Whether the lease indicator in SpringBoard shows the holder's name.
