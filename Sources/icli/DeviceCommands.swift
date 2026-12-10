@@ -80,11 +80,15 @@ extension Device {
 
         struct Set: ParsableCommand {
             @OptionGroup var output: OutputOptions
-            @Argument(help: "Brightness from 0 to 1.") var value: Double
+            @Argument(help: "Brightness percentage from 0 to 100.") var value: Double
             func run() {
                 emit(output) {
-                    try setBrightness(value)
-                    return brightnessReport(value)
+                    guard value.isFinite, (0...100).contains(value) else {
+                        throw IcliError.failed("brightness must be between 0 and 100")
+                    }
+                    let level = value / 100
+                    try setBrightness(level)
+                    return brightnessReport(level)
                 }
             }
         }
@@ -312,7 +316,7 @@ extension Device {
 }
 
 private func brightnessReport(_ level: Double) -> [String: Any] {
-    var result: [String: Any] = ["brightness": level]
+    var result: [String: Any] = ["brightness": level * 100]
     if let auto = autoBrightness() {
         result["auto_brightness"] = auto
     }

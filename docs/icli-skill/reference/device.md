@@ -4,8 +4,8 @@
 | --- | --- | --- | --- | --- |
 | `device info` | Model, iOS, battery, storage, memory, bootstrap layout | | no | any |
 | `device jetsam` | Jetsam bands, jetsam property lists, memory pressure | | usually (without root, `priorities_error` replaces the band list) | any |
-| `device brightness get` | Brightness 0–1 | | no | unlocked |
-| `device brightness set <value>` | Set brightness (0–1) | | no | unlocked |
+| `device brightness get` | Brightness percent (0–100) | | no | unlocked |
+| `device brightness set <value>` | Set brightness percent (0–100), e.g. 50 | | no | unlocked |
 | `device volume get` | Volume, active volume and category | `--category Audio/Video` | no | unlocked |
 | `device volume set <value>` | Set volume (0–1) | `--category Audio/Video` | no | unlocked |
 | `device rotation get` | Orientation name and degrees, rotation lock | | no | unlocked |

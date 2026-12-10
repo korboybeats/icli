@@ -1449,7 +1449,8 @@ def brightness_volume(d):
     try:
         for value in [0.25, 0.65]:
             if backlight:
-                applied = d.cli('device', 'brightness', 'set', str(value), expected=None)
+                percent = value * 100
+                applied = d.cli('device', 'brightness', 'set', str(percent), expected=None)
                 # A virtual display without a backlight reports no auto-brightness
                 # and keeps its level; icli says so instead of claiming success.
                 if applied.get('error') == 'unavailable' and 'auto_brightness' not in reading:
@@ -1458,15 +1459,16 @@ def brightness_volume(d):
                                           f'field, so the display has no backlight to set ({applied["message"]}); '
                                           'only volume was tested.')
                 else:
-                    assert applied.get('brightness') == value and applied.get('auto_brightness', False) == auto, applied
+                    assert abs(applied['brightness'] - percent) < 1e-9 and applied.get('auto_brightness', False) == auto, applied
                     assert d.cli('app', 'frontmost')['bundle_id'] == BUNDLE
                     time.sleep(0.2)
                     if not auto:
-                        assert abs(d.cli('device', 'brightness', 'get')['brightness']-value) < 0.03
+                        assert abs(d.cli('device', 'brightness', 'get')['brightness'] - percent) < 3
             d.cli('device', 'volume', 'set', str(value))
             time.sleep(0.2)
             assert abs(d.cli('device', 'volume', 'get')['volume']-value) < 0.03
-        d.cli('device', 'brightness', 'set', '1.1', expected=1)
+        for invalid in ['-1', '101', 'nan']:
+            d.cli('device', 'brightness', 'set', invalid, expected=1)
         d.cli('device', 'volume', 'set', 'nan', expected=1)
     finally:
         if backlight:
